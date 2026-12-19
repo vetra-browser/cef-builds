@@ -1,0 +1,97 @@
+name: Build CEF
+
+on:
+  push:
+    branches: [main]
+    paths: [CEF_VERSION]
+  workflow_dispatch:
+    inputs:
+      cef_version:
+        description: "CEF version to build (defaults to CEF_VERSION file)"
+        required: false
+        default: ""
+      platforms:
+        description: "Comma-separated platforms or 'all' (windows64,windowsarm64,linux64,linuxarm64,macosarm64,macosx64)"
+        required: false
+        default: "all"
+      gn_defines:
+        description: "Extra GN args appended after standard official codecs defines"
+        required: false
+        default: ""
+      pgo:
+        description: "Enable Chromium PGO profiles on native x64/arm64 targets"
+        type: boolean
+        required: false
+        default: true
+      clean:
+        description: "Ignore cached object files from prior builds of the same branch"
+        type: boolean
+        required: false
+        default: false
+      resume_run:
+        description: "Optional run ID to resume from cef-state-<platform>-<resume_part>"
+        required: false
+        default: ""
+      resume_part:
+        description: "Optional two-digit slice number to resume from (e.g. 02)"
+        required: false
+        default: ""
+
+run-name: >-
+  CEF ${{ inputs.cef_version || 'from CEF_VERSION' }} (${{ inputs.platforms || 'all' }})
+
+permissions:
+  contents: write
+  actions: write
+  id-token: write
+  attestations: write
+
+jobs:
+  setup:
+    name: Resolve matrix & tag version
+    runs-on: ubuntu-24.04
+    outputs:
+      matrix: ${{ steps.matrix.outputs.matrix }}
+      cef_version: ${{ steps.version.outputs.cef_version }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Resolve CEF version
+        id: version
+        env:
+          INPUT_VERSION: ${{ inputs.cef_version }}
+        run: |
+          ver="${INPUT_VERSION:-$(tr -d '[:space:]' < CEF_VERSION)}"
+          echo "Resolved CEF_VERSION=$ver"
+          echo "cef_version=$ver" >> "$GITHUB_OUTPUT"
+
+      - name: Tag source commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CEF_VERSION: ${{ steps.version.outputs.cef_version }}
+        run: bash scripts/cef-build.sh tag
+
+      - name: Build platform matrix
+        id: matrix
+        env:
+          PLATFORMS: ${{ inputs.platforms || 'all' }}
+        run: bash scripts/matrix.sh >> "$GITHUB_OUTPUT"
+
+  platform:
+    name: "${{ matrix.platform }}"
+    needs: setup
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJson(needs.setup.outputs.matrix) }}
+    uses: ./.github/workflows/build-platform.yml
+    with:
+      platform: ${{ matrix.platform }}
+      runner: ${{ matrix.runner }}
+      cef_version: ${{ needs.setup.outputs.cef_version }}
+      gn_defines: ${{ inputs.gn_defines || '' }}
+      pgo: ${{ github.event_name != 'workflow_dispatch' || inputs.pgo }}
+      clean: ${{ inputs.clean == true }}
+      resume_run: ${{ inputs.resume_run || '' }}
+      resume_part: ${{ inputs.resume_part || '' }}

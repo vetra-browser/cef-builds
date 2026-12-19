@@ -1,0 +1,20 @@
+{
+  "windows64": {
+    "runner": "windows-2025"
+  },
+  "windowsarm64": {
+    "runner": "windows-2025"
+  },
+  "linux64": {
+    "runner": "ubuntu-24.04"
+  },
+  "linuxarm64": {
+    "runner": "ubuntu-24.04"
+  },
+  "macosarm64": {
+    "runner": "xcode-27"
+  },
+  "macosx64": {
+    "runner": "xcode-27"
+  }
+}
