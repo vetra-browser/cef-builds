@@ -7,7 +7,7 @@ BUILD_TARGETS=(cefsimple chrome_sandbox)
 WORK="${CEF_WORK:-$HOME/cef}"
 
 platform_gn_defines() {
-  echo "use_sysroot=true is_cfi=false${LINUX_GN_DEFINES:+ $LINUX_GN_DEFINES}"
+  echo "use_sysroot=true is_cfi=false is_component_ffmpeg=true${LINUX_GN_DEFINES:+ $LINUX_GN_DEFINES}"
 }
 
 platform_prepare() {

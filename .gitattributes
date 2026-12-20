@@ -1,6 +1,6 @@
 * text=auto eol=lf
+*.patch text eol=lf
 *.sh text eol=lf
 *.py text eol=lf
 *.yml text eol=lf
 *.json text eol=lf
-CEF_VERSION text eol=lf

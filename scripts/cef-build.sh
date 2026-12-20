@@ -2,10 +2,12 @@
 # First-party Vetra CEF minimal distribution builder.
 #
 # Pulls official upstream `chromiumembedded/cef` and Google Chromium sources via
-# CEF's `automate-git.py`, compiles minimal Release distributions with proprietary
-# media codecs enabled (`proprietary_codecs=true`, `ffmpeg_branding="Chrome"` for
-# H.264, AAC, and HEVC MSE playback), verifies compiled FFmpeg codec objects, and
-# packages `cef_binary_<version>_<platform>_minimal.tar.bz2`.
+# CEF's `automate-git.py`, applies Vetra's OS-decoder & Linux component-FFmpeg
+# patches, compiles patent-clean minimal Release distributions
+# (`proprietary_codecs=true`, `ffmpeg_branding="Chromium"`, plus
+# `is_component_ffmpeg=true` on Linux), verifies that no patented FFmpeg H.264
+# or AAC software decoder objects were compiled in, and packages
+# `cef_binary_<version>_<platform>_minimal.tar.bz2`.
 #
 # Compatible with Bash 3.2+ (macOS, Ubuntu, Windows Git Bash).
 set -euo pipefail
@@ -18,8 +20,9 @@ OBJECTS_DIR="${RUNNER_TEMP:-/tmp}/cef-objects"
 # Chromium test fixtures unused by CEF targets; pruned after `gn gen` when safe.
 PRUNE_DIRS="third_party/blink/web_tests chrome/test/data content/test/data"
 
-# FFmpeg decoder units compiled exclusively under `ffmpeg_branding="Chrome"`.
-CODEC_SOURCES="libavcodec/h264dec.c libavcodec/aac/aacdec_float.c"
+# Patented FFmpeg software decoder units that MUST NOT be compiled under
+# `ffmpeg_branding="Chromium"`.
+FORBIDDEN_CODEC_SOURCES="libavcodec/h264dec.c libavcodec/aac/aacdec_float.c libavcodec/aac/aacdec_fixed.c"
 
 emit_output() {
   echo "$1"
@@ -50,10 +53,24 @@ tar_cmd() {
 }
 
 load_version() {
-  local pattern='^[0-9]+\.[0-9]+\.[0-9]+\+g[0-9a-f]+\+chromium-[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$' commit
+  local pattern='^[0-9]+\.[0-9]+\.[0-9]+\+g[0-9a-f]+\+chromium-[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$' commit rev_file="$ROOT/BUILD_REVISION"
   CEF_VERSION="${CEF_VERSION:-$(tr -d '[:space:]' < "$ROOT/CEF_VERSION")}"
   [[ $CEF_VERSION =~ $pattern ]] ||
     fail "Invalid CEF_VERSION '$CEF_VERSION' (expected '<cef>+g<sha>+chromium-<major.minor.branch.patch>')."
+  if [[ -z "${BUILD_REVISION:-}" ]]; then
+    if [[ -f "$rev_file" ]]; then
+      BUILD_REVISION="$(tr -d '[:space:]' < "$rev_file")"
+    else
+      BUILD_REVISION="1"
+    fi
+  fi
+  [[ "$BUILD_REVISION" =~ ^[1-9][0-9]*$ ]] ||
+    fail "Invalid BUILD_REVISION '$BUILD_REVISION' (expected positive integer)."
+  if (( BUILD_REVISION > 1 )); then
+    RELEASE_TAG="${CEF_VERSION}-r${BUILD_REVISION}"
+  else
+    RELEASE_TAG="$CEF_VERSION"
+  fi
   CHROMIUM_VERSION="${CEF_VERSION##*+chromium-}"
   CEF_BRANCH="${CEF_BRANCH:-$(echo "$CHROMIUM_VERSION" | cut -d. -f3)}"
   commit="${CEF_VERSION#*+g}"
@@ -93,7 +110,7 @@ disk_status() {
 }
 
 gn_defines() {
-  local defines="is_official_build=true proprietary_codecs=true ffmpeg_branding=Chrome symbol_level=0 treat_warnings_as_errors=false"
+  local defines="is_official_build=true proprietary_codecs=true ffmpeg_branding=Chromium symbol_level=0 treat_warnings_as_errors=false"
   local extra
   extra="$(platform_gn_defines)"
   if [[ -n "$extra" ]]; then
@@ -106,15 +123,17 @@ gn_defines() {
 }
 
 print_config() {
-  echo "CEF_VERSION: $CEF_VERSION"
-  echo "CEF_BRANCH:  $CEF_BRANCH"
-  echo "CEF_COMMIT:  $CEF_COMMIT"
-  echo "PLATFORM:    $PLATFORM"
-  echo "WORKSPACE:   $WORK"
-  echo "OUT_DIR:     $OUT"
-  echo "TARGETS:     ${BUILD_TARGETS[*]}"
-  echo "ARCHIVE:     $DIST_NAME.tar.bz2"
-  echo "GN_DEFINES:  $(gn_defines)"
+  echo "CEF_VERSION:    $CEF_VERSION"
+  echo "BUILD_REVISION: $BUILD_REVISION"
+  echo "RELEASE_TAG:    $RELEASE_TAG"
+  echo "CEF_BRANCH:     $CEF_BRANCH"
+  echo "CEF_COMMIT:     $CEF_COMMIT"
+  echo "PLATFORM:       $PLATFORM"
+  echo "WORKSPACE:      $WORK"
+  echo "OUT_DIR:        $OUT"
+  echo "TARGETS:        ${BUILD_TARGETS[*]}"
+  echo "ARCHIVE:        $DIST_NAME.tar.bz2"
+  echo "GN_DEFINES:     $(gn_defines)"
 }
 
 prepare() {
@@ -124,8 +143,13 @@ prepare() {
 }
 
 toolchain_key() {
-  local sysroots="$SRC/build/linux/sysroot_scripts/sysroots.json"
+  local sysroots="$SRC/build/linux/sysroot_scripts/sysroots.json" patch
   echo "branch $CEF_BRANCH"
+  echo "gn_defines $(gn_defines)"
+  for patch in "$ROOT"/patches/chromium/*.patch "$ROOT"/patches/cef/*.patch; do
+    [[ -f "$patch" ]] || continue
+    echo "patch $(basename "$patch") $(sha256 < "$patch" | cut -d' ' -f1)"
+  done
   grep -hE '^(CLANG|RUST)_(SUB_)?REVISION =' \
     "$SRC/tools/clang/scripts/update.py" "$SRC/tools/rust/update_rust.py" || true
   grep -E "^  '(libcxx|libcxxabi|libunwind|llvm_libc)_revision'" "$SRC/DEPS" || true
@@ -186,30 +210,68 @@ restore_objects() {
   echo "Restored cached object directory ($OUT). Disk: $(disk_status)"
 }
 
+apply_patch_series() {
+  local target_dir="$1" patch_dir="$2" patch name git_args=()
+  [[ -d "$patch_dir" ]] || return 0
+  if [[ -e "$target_dir/.git" ]]; then
+    git_args=(-C "$target_dir" apply --whitespace=nowarn)
+  elif [[ -e "$SRC/.git" && "$target_dir" == "$SRC/"* ]]; then
+    git_args=(-C "$SRC" apply --whitespace=nowarn "--directory=${target_dir#"$SRC/"}")
+  else
+    git_args=(-C "$target_dir" apply --unsafe-paths --whitespace=nowarn)
+  fi
+  for patch in "$patch_dir"/*.patch; do
+    [[ -f "$patch" ]] || continue
+    name="$(basename "$patch")"
+    if git "${git_args[@]}" --reverse --check "$patch" > /dev/null 2>&1; then
+      echo "Patch already applied: $name"
+      continue
+    fi
+    git "${git_args[@]}" --check "$patch" ||
+      fail "Patch $name failed pre-flight check on $target_dir (CEF $CEF_VERSION)."
+    git "${git_args[@]}" "$patch" ||
+      fail "Failed to apply patch $name on $target_dir."
+    echo "Applied patch: $name"
+  done
+}
+
+apply_patches() {
+  apply_patch_series "$SRC" "$ROOT/patches/chromium"
+  apply_patch_series "$SRC/cef" "$ROOT/patches/cef"
+}
+
 check_configured_codecs() {
   local source
-  for source in $CODEC_SOURCES; do
-    grep -rqsF --include='*.ninja' "third_party/ffmpeg/$source" "$OUT/obj/third_party/ffmpeg" ||
-      fail "GN build graph does not include third_party/ffmpeg/$source — proprietary codecs are missing."
-    echo "Verified in GN ninja graph: $source"
+  for source in $FORBIDDEN_CODEC_SOURCES; do
+    if grep -rqsF --include='*.ninja' "third_party/ffmpeg/$source" "$OUT/obj/third_party/ffmpeg"; then
+      fail "GN build graph unexpectedly includes patented FFmpeg decoder third_party/ffmpeg/$source under ffmpeg_branding=Chromium."
+    fi
+    echo "Verified excluded from GN ninja graph: $source"
   done
 }
 
 check_codecs() {
   local objects="$OUT/obj/third_party/ffmpeg" source name ext found
   [[ -d "$objects" ]] || fail "Missing $objects — FFmpeg was not compiled."
-  for source in $CODEC_SOURCES; do
+  for source in $FORBIDDEN_CODEC_SOURCES; do
     name="$(basename "$source" .c)"
-    found=""
     for ext in "$name.o" "$name.obj"; do
       found="$(find "$objects" -name "$ext" | head -n 1)"
-      if [[ -n "$found" ]]; then
-        break
-      fi
+      [[ -z "$found" ]] ||
+        fail "Patented FFmpeg decoder object ${found#"$OUT/"} was compiled — expected patent-clean ffmpeg_branding=Chromium build."
     done
-    [[ -n "$found" ]] || fail "Compiled FFmpeg object for $source not found — proprietary decoders missing."
-    echo "Verified compiled codec object: ${found#"$OUT/"}"
+    echo "Verified patent-clean (no compiled object for $source)"
   done
+  if [[ "$PLATFORM" == linux* ]]; then
+    [[ -f "$OUT/libffmpeg.so" ]] ||
+      fail "Expected component $OUT/libffmpeg.so on $PLATFORM (is_component_ffmpeg=true)."
+    if command -v nm > /dev/null; then
+      if nm -D "$OUT/libffmpeg.so" | grep -Eq '\bff_(h264|aac)_decoder\b'; then
+        fail "$OUT/libffmpeg.so exports patented ff_h264_decoder/ff_aac_decoder symbols!"
+      fi
+      echo "Verified $OUT/libffmpeg.so exports no patented H.264/AAC decoder symbols."
+    fi
+  fi
 }
 
 prune_unused_test_trees() {
@@ -276,6 +338,7 @@ fetch() {
   [[ "$actual" == "$CEF_VERSION" ]] ||
     fail "Checked out CEF version '$actual' does not match expected '$CEF_VERSION'."
 
+  apply_patches
   platform_after_checkout
 
   if restore_objects; then
@@ -288,7 +351,10 @@ fetch() {
   )
   cat "$OUT/args.gn"
   grep -q 'proprietary_codecs *= *true' "$OUT/args.gn" || fail "args.gn missing proprietary_codecs = true"
-  grep -q 'ffmpeg_branding *= *"Chrome"' "$OUT/args.gn" || fail "args.gn missing ffmpeg_branding = \"Chrome\""
+  grep -q 'ffmpeg_branding *= *"Chromium"' "$OUT/args.gn" || fail "args.gn missing ffmpeg_branding = \"Chromium\""
+  if [[ "$PLATFORM" == linux* ]]; then
+    grep -q 'is_component_ffmpeg *= *true' "$OUT/args.gn" || fail "args.gn missing is_component_ffmpeg = true on $PLATFORM"
+  fi
   check_configured_codecs
 
   if [[ "$reused_objects" == true ]]; then
@@ -356,6 +422,11 @@ distrib() {
       --no-docs
   )
   [[ -f "$out/$DIST_NAME.tar.bz2" ]] || fail "Expected $DIST_NAME.tar.bz2, found: $(ls "$out")"
+  if [[ "$PLATFORM" == linux* ]]; then
+    tar_cmd -tjf "$out/$DIST_NAME.tar.bz2" | grep -qxF "$DIST_NAME/Release/libffmpeg.so" ||
+      fail "Linux archive $DIST_NAME.tar.bz2 is missing $DIST_NAME/Release/libffmpeg.so"
+    echo "Verified $DIST_NAME/Release/libffmpeg.so inside archive"
+  fi
   mv "$out/$DIST_NAME.tar.bz2" "$DIST_DIR/"
   cp "$OUT/args.gn" "$DIST_DIR/$DIST_NAME.args.gn"
   (cd "$DIST_DIR" && sha256 "$DIST_NAME.tar.bz2" > "$DIST_NAME.tar.bz2.sha256")
@@ -427,18 +498,20 @@ drop_artifacts() {
 }
 
 tag_version() {
-  local repo="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY"
-  if [[ -n "$(git ls-remote "$repo" "refs/tags/$CEF_VERSION")" ]]; then
-    echo "Git tag $CEF_VERSION already exists."
-  elif gh api -X POST "repos/$GITHUB_REPOSITORY/git/refs" -f ref="refs/tags/$CEF_VERSION" -f sha="$GITHUB_SHA" > /dev/null; then
-    echo "Created Git tag $CEF_VERSION -> $GITHUB_SHA"
+  local repo="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" target_sha="${TAG_SHA:-$GITHUB_SHA}"
+  if [[ -n "$(git ls-remote "$repo" "refs/tags/$RELEASE_TAG")" ]]; then
+    echo "Git tag $RELEASE_TAG already exists."
+  elif gh api -X POST "repos/$GITHUB_REPOSITORY/git/refs" -f ref="refs/tags/$RELEASE_TAG" -f sha="$target_sha" > /dev/null; then
+    echo "Created Git tag $RELEASE_TAG -> $target_sha"
   else
-    echo "::warning::Could not pre-create tag $CEF_VERSION via GITHUB_TOKEN; release step will target commit SHA."
+    echo "::warning::Could not pre-create tag $RELEASE_TAG via GITHUB_TOKEN; release step will target commit SHA."
   fi
 }
 
 publish() {
-  local files=() file version="" name parsed notes target assets missing attempt
+  local files=() file version="" release_tag="" name parsed notes target assets missing attempt
+  load_version
+  release_tag="$RELEASE_TAG"
   while IFS= read -r file; do
     files+=("$file")
   done < <(find "$DIST_DIR" -type f -name 'cef_binary_*_minimal.*' | sort)
@@ -455,8 +528,13 @@ publish() {
       (cd "$(dirname "$file")" && sha256 -c "$name")
     fi
   done
+  [[ "$version" == "$CEF_VERSION" ]] ||
+    fail "Distribution version '$version' does not match expected CEF_VERSION '$CEF_VERSION'."
 
-  notes="First-party Vetra minimal CEF **$version** distributions compiled from official \`chromiumembedded/cef\` and Google Chromium sources with \`proprietary_codecs=true\` and \`ffmpeg_branding=\"Chrome\"\` (H.264, AAC, HEVC).
+  notes="First-party Vetra patent-clean minimal CEF **$version** (release \`$release_tag\`) distributions compiled from official \`chromiumembedded/cef\` and Google Chromium sources with \`proprietary_codecs=true\` and \`ffmpeg_branding=\"Chromium\"\`:
+
+- **Windows & macOS**: MP4/MSE container demuxing enabled without bundling patented FFmpeg H.264/AAC software decoders; H.264/HEVC video and AAC audio decode via OS-licensed platform decoders (Windows D3D11/Media Foundation, macOS VideoToolbox/AudioToolbox).
+- **Linux**: compiled with \`is_component_ffmpeg=true\`, shipping a patent-clean \`libffmpeg.so\` while allowing runtime loading of user-installed system FFmpeg codec packages.
 
 ### Verification
 
@@ -468,23 +546,23 @@ gh attestation verify cef_binary_${version}_<platform>_minimal.tar.bz2 --repo $G
 
 Built on isolated GitHub-hosted runners in $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/${SOURCE_RUN_ID:-$GITHUB_RUN_ID}."
 
-  if gh release view "$version" > /dev/null 2>&1; then
-    gh release upload "$version" "${files[@]}" --clobber
-  elif [[ -n "$(git ls-remote "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" "refs/tags/$version")" ]]; then
-    gh release create "$version" "${files[@]}" \
+  if gh release view "$release_tag" > /dev/null 2>&1; then
+    gh release upload "$release_tag" "${files[@]}" --clobber
+  elif [[ -n "$(git ls-remote "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" "refs/tags/$release_tag")" ]]; then
+    gh release create "$release_tag" "${files[@]}" \
       --verify-tag \
-      --title "CEF $version (H.264 / AAC / HEVC)" \
+      --title "CEF $release_tag (Patent-Clean OS Decoders)" \
       --notes "$notes"
   else
     target="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/${SOURCE_RUN_ID:-$GITHUB_RUN_ID}" --jq .head_sha)"
-    gh release create "$version" "${files[@]}" \
+    gh release create "$release_tag" "${files[@]}" \
       --target "$target" \
-      --title "CEF $version (H.264 / AAC / HEVC)" \
+      --title "CEF $release_tag (Patent-Clean OS Decoders)" \
       --notes "$notes"
   fi
 
   for attempt in 1 2 3 4 5; do
-    assets="$(gh release view "$version" --json assets --jq '.assets[].name')"
+    assets="$(gh release view "$release_tag" --json assets --jq '.assets[].name')"
     missing=""
     for file in "${files[@]}"; do
       grep -qxF "$(basename "$file")" <<< "$assets" || {
@@ -493,11 +571,11 @@ Built on isolated GitHub-hosted runners in $GITHUB_SERVER_URL/$GITHUB_REPOSITORY
       }
     done
     [[ -n "$missing" ]] || break
-    (( attempt < 5 )) || fail "Uploaded asset '$missing' did not appear on release $version."
+    (( attempt < 5 )) || fail "Uploaded asset '$missing' did not appear on release $release_tag."
     echo "Waiting for GitHub Releases index to show $missing (retry $attempt)..."
     sleep $(( attempt * 5 ))
   done
-  echo "Successfully published assets to release $version"
+  echo "Successfully published assets to release $release_tag"
 }
 
 run_stage() {

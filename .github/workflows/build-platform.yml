@@ -6,6 +6,7 @@ on:
       platform: { type: string, required: true }
       runner: { type: string, required: true }
       cef_version: { type: string, required: true }
+      build_revision: { type: string, default: "1" }
       gn_defines: { type: string, default: "" }
       pgo: { type: boolean, default: true }
       clean: { type: boolean, default: false }
@@ -25,6 +26,7 @@ defaults:
 env:
   PLATFORM: ${{ inputs.platform }}
   CEF_VERSION: ${{ inputs.cef_version }}
+  BUILD_REVISION: ${{ inputs.build_revision }}
   GN_DEFINES_EXTRA: ${{ inputs.gn_defines }}
   CEF_PGO: ${{ inputs.pgo }}
   BUILD_UNTIL_MINUTE: "300"
@@ -103,7 +105,7 @@ jobs:
         run: bash scripts/cef-build.sh build
 
       - &check-codecs
-        name: Verify compiled FFmpeg H.264 & AAC objects
+        name: Verify patent-clean FFmpeg build (no bundled H.264/AAC decoders)
         if: steps.build.outputs.status == 'finished'
         run: bash scripts/cef-build.sh check-codecs
 
@@ -399,7 +401,7 @@ jobs:
         needs.build-16.outputs.status == 'finished'
       )
     concurrency:
-      group: publish-cef-release-${{ github.repository }}-${{ inputs.cef_version }}
+      group: publish-cef-release-${{ github.repository }}-${{ inputs.cef_version }}-r${{ inputs.build_revision }}
       cancel-in-progress: false
     steps:
       - uses: actions/checkout@v7
