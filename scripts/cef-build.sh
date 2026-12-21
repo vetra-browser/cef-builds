@@ -423,7 +423,7 @@ distrib() {
   )
   [[ -f "$out/$DIST_NAME.tar.bz2" ]] || fail "Expected $DIST_NAME.tar.bz2, found: $(ls "$out")"
   if [[ "$PLATFORM" == linux* ]]; then
-    tar_cmd -tjf "$out/$DIST_NAME.tar.bz2" | grep -qxF "$DIST_NAME/Release/libffmpeg.so" ||
+    tar_cmd -tjf "$out/$DIST_NAME.tar.bz2" "$DIST_NAME/Release/libffmpeg.so" > /dev/null ||
       fail "Linux archive $DIST_NAME.tar.bz2 is missing $DIST_NAME/Release/libffmpeg.so"
     echo "Verified $DIST_NAME/Release/libffmpeg.so inside archive"
   fi

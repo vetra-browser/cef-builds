@@ -54,6 +54,10 @@ on:
 run-name: >-
   CEF ${{ inputs.cef_version || 'from CEF_VERSION' }} (${{ inputs.platforms || 'all' }})
 
+concurrency:
+  group: build-cef-${{ inputs.cef_version || github.ref }}
+  cancel-in-progress: false
+
 permissions:
   contents: write
   actions: write
