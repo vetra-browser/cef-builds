@@ -500,7 +500,13 @@ drop_artifacts() {
 tag_version() {
   local repo="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" target_sha="${TAG_SHA:-$GITHUB_SHA}"
   if [[ -n "$(git ls-remote "$repo" "refs/tags/$RELEASE_TAG")" ]]; then
-    echo "Git tag $RELEASE_TAG already exists."
+    if gh release view "$RELEASE_TAG" > /dev/null 2>&1; then
+      echo "Git tag and release $RELEASE_TAG already exist."
+    elif gh api -X PATCH "repos/$GITHUB_REPOSITORY/git/refs/tags/$RELEASE_TAG" -f sha="$target_sha" -F force=true > /dev/null; then
+      echo "Updated unpublished Git tag $RELEASE_TAG -> $target_sha"
+    else
+      echo "::warning::Could not update unpublished tag $RELEASE_TAG; keeping existing ref."
+    fi
   elif gh api -X POST "repos/$GITHUB_REPOSITORY/git/refs" -f ref="refs/tags/$RELEASE_TAG" -f sha="$target_sha" > /dev/null; then
     echo "Created Git tag $RELEASE_TAG -> $target_sha"
   else

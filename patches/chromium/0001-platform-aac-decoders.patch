@@ -1,3 +1,85 @@
+diff --git a/media/BUILD.gn b/media/BUILD.gn
+--- a/media/BUILD.gn
++++ b/media/BUILD.gn
+@@ -87,11 +87,9 @@ buildflag_header("media_buildflags") {
+   }
+ }
+ 
+-if (proprietary_codecs && media_use_ffmpeg) {
+-  assert(
+-      ffmpeg_branding != "Chromium",
+-      "proprietary codecs and ffmpeg_branding set to Chromium are incompatible")
+-}
++# Vetra builds with proprietary_codecs=true and ffmpeg_branding="Chromium",
++# routing H.264/HEVC/AAC to OS decoders on Windows/macOS and swappable
++# component libffmpeg.so on Linux without bundling patented FFmpeg decoders.
+ 
+ # Common configuration for targets in the media directory; these must not be
+ # exported since things like USE_NEON have different meanings elsewhere in the
+diff --git a/media/base/supported_types.cc b/media/base/supported_types.cc
+--- a/media/base/supported_types.cc
++++ b/media/base/supported_types.cc
+@@ -37,6 +37,13 @@
+ #include "base/win/windows_version.h"
+ #endif
+ 
++#if BUILDFLAG(ENABLE_FFMPEG)
++#include "third_party/ffmpeg/ffmpeg_features.h"  // nogncheck
++extern "C" {
++#include <libavcodec/avcodec.h>
++}
++#endif
++
+ namespace media {
+ 
+ namespace {
+@@ -295,7 +302,15 @@ bool IsDecoderAV1Supported(const VideoType& type) {
+ 
+ bool IsDecoderAACSupported(const AudioType& type) {
+   if (type.profile != AudioCodecProfile::kXHE_AAC) {
++#if BUILDFLAG(IS_LINUX)
++#if BUILDFLAG(ENABLE_FFMPEG)
++    return avcodec_find_decoder(AV_CODEC_ID_AAC) != nullptr;
++#else
++    return false;
++#endif
++#else
+     return true;
++#endif
+   }
+ #if BUILDFLAG(ENABLE_MOJO_AUDIO_DECODER) && \
+     (BUILDFLAG(IS_ANDROID) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN))
+@@ -447,7 +462,13 @@ bool IsDecoderSupportedVideoType(const VideoType& type) {
+     case VideoCodec::kTheora:
+       return IsDecoderBuiltInVideoCodec(type.codec);
+     case VideoCodec::kH264:
++#if BUILDFLAG(IS_LINUX)
++      return IsDecoderBuiltInVideoCodec(type.codec) ||
++             GetSupplementalDecoderVideoProfileCache()->IsProfileSupported(
++                 type.profile);
++#else
+       return true;
++#endif
+     case VideoCodec::kVP8:
+       return IsDecoderBuiltInVideoCodec(type.codec)
+                  ? true
+@@ -580,11 +601,13 @@ bool IsEncoderOptionalVideoType(const media::VideoType& type) {
+ 
+ bool IsDecoderBuiltInVideoCodec(VideoCodec codec) {
+-#if BUILDFLAG(ENABLE_FFMPEG_VIDEO_DECODERS) && BUILDFLAG(USE_PROPRIETARY_CODECS)
++#if BUILDFLAG(ENABLE_FFMPEG) && BUILDFLAG(ENABLE_FFMPEG_VIDEO_DECODERS) && \
++    BUILDFLAG(USE_PROPRIETARY_CODECS)
+   if (codec == VideoCodec::kH264) {
+-    return true;
++    return avcodec_find_decoder(AV_CODEC_ID_H264) != nullptr;
+   }
+-#endif  // BUILDFLAG(ENABLE_FFMPEG_VIDEO_DECODERS) &&
++#endif  // BUILDFLAG(ENABLE_FFMPEG) &&
++        // BUILDFLAG(ENABLE_FFMPEG_VIDEO_DECODERS) &&
+         // BUILDFLAG(USE_PROPRIETARY_CODECS)
+ #if BUILDFLAG(ENABLE_LIBVPX)
+   if (codec == VideoCodec::kVP8 || codec == VideoCodec::kVP9) {
+     return true;
 diff --git a/media/base/win/mf_helpers.cc b/media/base/win/mf_helpers.cc
 index e121ba1..4843f73 100644
 --- a/media/base/win/mf_helpers.cc

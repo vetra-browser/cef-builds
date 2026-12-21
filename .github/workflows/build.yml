@@ -3,7 +3,10 @@ name: Build CEF
 on:
   push:
     branches: [main]
-    paths: [CEF_VERSION, BUILD_REVISION]
+    paths:
+      - CEF_VERSION
+      - BUILD_REVISION
+      - "patches/**"
   schedule:
     - cron: "17 4 * * *"
   workflow_dispatch:
